@@ -20,6 +20,7 @@
  */
 
 import fs from "node:fs/promises";
+import os from "node:os";
 
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
@@ -50,8 +51,10 @@ import {
 const GUEST_WORKSPACE = "/workspace";
 const DEFAULT_GREP_LIMIT = 100;
 
+const MOUNTS_CONFIG_FILENAME = "pi-gondolin-mount-config.yml";
+
 // Files masked from the VM filesystem (read from host before VM creation)
-const MASKED_GUEST_FILES = ["/pi-gondolin-mount-config.yml"];
+const MASKED_GUEST_FILES = [`/${MOUNTS_CONFIG_FILENAME}`];
 
 // Additional mounts configured via pi-gondolin-mount-config.yml (read from host before VM creation, masked from guest)
 interface MountEntry {
@@ -65,12 +68,23 @@ let additionalMounts: MountEntry[] = [];
 // Custom Gondolin image directory in use (from config `image` or GONDOLIN_GUEST_DIR); undefined = default image
 let activeImagePath: string | undefined;
 
-async function loadMountsConfig(
-	localCwd: string,
-): Promise<{ mounts: MountEntry[]; image: string | undefined; errors: string[] }> {
-	const filePath = path.join(localCwd, "pi-gondolin-mount-config.yml");
+// Default mounts merged into every session, from ~/.pi/pi-gondolin-mount-config-default.yml.
+// Local pi-gondolin-mount-config.yml entries take precedence over defaults
+// with the same guest path.
+const DEFAULT_MOUNTS_FILE = ".pi/pi-gondolin-mount-config-default.yml";
+
+interface ParsedMountsConfig {
+	mounts: MountEntry[];
+	image?: string;
+	errors: string[];
+}
+
+async function parseMountsFile(
+	filePath: string,
+	options: { allowOverlap: boolean },
+): Promise<ParsedMountsConfig> {
 	const errors: string[] = [];
-	let mounts: MountEntry[] = [];
+	const mounts: MountEntry[] = [];
 	let image: string | undefined;
 	try {
 		const raw = await fs.readFile(filePath, "utf8");
@@ -79,11 +93,11 @@ async function loadMountsConfig(
 			parsed = parseYaml(raw);
 		} catch {
 			errors.push(`${filePath}: invalid YAML`);
-			return { mounts, image, errors };
+			return { mounts, errors };
 		}
 		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
 			errors.push(`${filePath}: config must be a YAML object`);
-			return { mounts, image, errors };
+			return { mounts, errors };
 		}
 		const obj = parsed as Record<string, unknown>;
 		const rawImage = obj.image;
@@ -91,17 +105,17 @@ async function loadMountsConfig(
 			if (typeof rawImage !== "string" || rawImage.trim() === "") {
 				errors.push(`${filePath}: "image" must be a non-empty string (path to a gondolin build output directory)`);
 			} else {
-				image = path.isAbsolute(rawImage) ? rawImage : path.resolve(localCwd, rawImage);
+				image = path.isAbsolute(rawImage) ? rawImage : path.resolve(path.dirname(filePath), rawImage);
 			}
 		}
 		const rawMounts = obj.mounts;
-		if (!Array.isArray(rawMounts)) {
+		if (rawMounts !== undefined && !Array.isArray(rawMounts)) {
 			errors.push(`${filePath}: "mounts" must be a YAML array`);
-			return { mounts, image, errors };
+			return { mounts, errors };
 		}
 		const seenGuests = new Set<string>();
-		for (let i = 0; i < rawMounts.length; i++) {
-			const entry = rawMounts[i];
+		for (let i = 0; i < (rawMounts ?? []).length; i++) {
+			const entry = (rawMounts as unknown[])[i];
 			if (typeof entry !== "string") {
 				errors.push(`${filePath}: mounts[${i}]: entry must be a string (e.g. "/host/path:/guest/path")`);
 				continue;
@@ -137,25 +151,26 @@ async function loadMountsConfig(
 				);
 				continue;
 			}
-			if (guestPath === GUEST_WORKSPACE || guestPath.startsWith(GUEST_WORKSPACE + "/")) {
+			const overlapsWorkspace = guestPath === GUEST_WORKSPACE || guestPath.startsWith(GUEST_WORKSPACE + "/");
+			if (overlapsWorkspace && !options.allowOverlap) {
 				errors.push(
 					`${filePath}: mounts[${i}]: "${entry}" — guest path cannot overlap with ${GUEST_WORKSPACE}`,
 				);
 				continue;
 			}
+			if (overlapsWorkspace) {
+				// Default mount already covered by the workspace mount; skip silently.
+				continue;
+			}
 			if (seenGuests.has(guestPath)) {
-				errors.push(
-					`${filePath}: mounts[${i}]: "${entry}" — duplicate guest path "${guestPath}"`,
-				);
+				errors.push(`${filePath}: mounts[${i}]: "${entry}" — duplicate guest path "${guestPath}"`);
 				continue;
 			}
 			seenGuests.add(guestPath);
 			try {
 				await fs.access(hostPath);
 			} catch {
-				errors.push(
-					`${filePath}: mounts[${i}]: "${entry}" — host path "${hostPath}" not accessible`,
-				);
+				errors.push(`${filePath}: mounts[${i}]: "${entry}" — host path "${hostPath}" not accessible`);
 			}
 			mounts.push({ guestPath: toPosix(guestPath), hostPath, mode });
 		}
@@ -164,9 +179,55 @@ async function loadMountsConfig(
 			errors.push(`${filePath}: ${(err as Error).message}`);
 		}
 	}
+	return { mounts, errors, ...(image !== undefined ? { image } : {}) };
+}
+
+// Search pi-gondolin-mount-config.yml upwards from the given directory, returning
+// the first hit (closest to cwd wins). Returns undefined when there is none.
+async function findMountsConfig(startDir: string): Promise<string | undefined> {
+	let dir = path.resolve(startDir);
+	for (;;) {
+		const candidate = path.join(dir, MOUNTS_CONFIG_FILENAME);
+		try {
+			await fs.access(candidate);
+			return candidate;
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+			// not present here, keep walking
+		}
+		const parent = path.dirname(dir);
+		if (parent === dir) return undefined; // reached filesystem root
+		dir = parent;
+	}
+}
+
+async function loadMountsConfig(
+	localCwd: string,
+): Promise<{ mounts: MountEntry[]; image: string | undefined; errors: string[] }> {
+	const errors: string[] = [];
+	// Defaults first; local config overrides defaults on guest-path collisions.
+	const defaults = await parseMountsFile(path.join(os.homedir(), DEFAULT_MOUNTS_FILE), { allowOverlap: true });
+	errors.push(...defaults.errors);
+	let localConfigPath: string;
+	try {
+		localConfigPath = (await findMountsConfig(localCwd)) ?? path.join(localCwd, MOUNTS_CONFIG_FILENAME);
+	} catch (err) {
+		// e.g. a config file exists but is not readable — surface it instead of
+		// silently using a config from further up the tree.
+		errors.push(`${localCwd}: error searching for ${MOUNTS_CONFIG_FILENAME}: ${(err as Error).message}`);
+		localConfigPath = path.join(localCwd, MOUNTS_CONFIG_FILENAME);
+	}
+	const local = await parseMountsFile(localConfigPath, {
+		allowOverlap: false,
+	});
+	errors.push(...local.errors);
+	const byGuestPath = new Map<string, MountEntry>();
+	for (const mount of defaults.mounts) byGuestPath.set(mount.guestPath, mount);
+	for (const mount of local.mounts) byGuestPath.set(mount.guestPath, mount);
+	const mounts = [...byGuestPath.values()];
 	// Sort by longest guest path first so nested mounts match correctly
 	mounts.sort((a, b) => b.guestPath.length - a.guestPath.length);
-	return { mounts, image, errors };
+	return { mounts, image: local.image ?? defaults.image, errors };
 }
 
 type TextToolResult<TDetails> = {
@@ -507,7 +568,8 @@ export default function (pi: ExtensionAPI) {
 	async function startVm(ctx?: ExtensionContext): Promise<VM> {
 		ctx?.ui.setStatus("gondolin", ctx.ui.theme.fg("accent", `Gondolin: starting ${GUEST_WORKSPACE}`));
 
-		// Load additional mounts + optional custom image from pi-gondolin-mount-config.yml (host read, masked from guest)
+		// Load additional mounts + optional custom image from ~/.pi/pi-gondolin-mount-config-default.yml
+		// and pi-gondolin-mount-config.yml (host read, masked from guest)
 		const { mounts: loadedMounts, image: configImage, errors: mountErrors } = await loadMountsConfig(localCwd);
 		additionalMounts = loadedMounts;
 		for (const err of mountErrors) {

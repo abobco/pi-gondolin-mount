@@ -39,7 +39,7 @@ The current working directory is mounted at `/workspace` inside the VM. File cha
 
 ## Additional mounts
 
-Create a `pi-gondolin-mount-config.yml` in your project directory to grant the VM access to directories outside the project. This file follows a docker-compose like syntax for mapping host directories to the VM. `<host-dir>:<guest-dir>:<privileges>`. 
+Create a `pi-gondolin-mount-config.yml` in your project directory to grant the VM access to directories outside the project. The file is searched for in the working directory and then each parent directory up to the filesystem root; the first one found wins. This lets a group of repositories under a common directory share the same config. It follows a docker-compose like syntax for mapping host directories to the VM. `<host-dir>:<guest-dir>:<privileges>`.
 
 Example:
 ```yaml
@@ -49,6 +49,18 @@ mounts:
 ```
 
 **Note: `pi-gondolin-mount-config.yml` is automatically masked from the VM**. This stops the sandboxed LLM from editing its own permissions
+
+## Default mounts
+
+Mounts listed in `~/.pi/pi-gondolin-mount-config-default.yml` are merged into **every** session, regardless of the directory pi was started from. This is useful for directories the agent should always be able to read, e.g. pi skills:
+
+```yaml
+# ~/.pi/pi-gondolin-mount-config-default.yml
+mounts:
+  - /home/user/.pi/agent/skills:/home/user/.pi/agent/skills:ro
+```
+
+The file uses the same syntax as `pi-gondolin-mount-config.yml`. A local `pi-gondolin-mount-config.yml` (see [Additional mounts](#additional-mounts) for how it is located) can override a default mount by reusing its guest path; entries whose guest path overlaps the working directory are skipped (the workspace mount already covers them).
 
 ## Custom images
 
@@ -76,7 +88,7 @@ GONDOLIN_GUEST_DIR=./rust-assets npx gondolin exec -- sh -lc "rustc --version &&
 Point the extension at the built asset directory. Two ways, config wins over the env var:
 
 ```yaml
-# pi-gondolin-mount-config.yml — relative paths resolve against the project dir
+# pi-gondolin-mount-config.yml — relative paths resolve against the config file's directory
 image: ./rust-assets
 ```
 
