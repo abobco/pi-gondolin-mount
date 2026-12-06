@@ -47,7 +47,10 @@ import {
 	type WriteOperations,
 } from "@earendil-works/pi-coding-agent";
 
-const GUEST_WORKSPACE = "/workspace";
+// Guest path the workspace is mounted at; resolved from the
+// GONDOLIN_GUEST_WORKSPACE env var, the "workspace" config key, or
+// "/workspace" (default).
+let guestWorkspace = "/workspace";
 const DEFAULT_GREP_LIMIT = 100;
 
 // Files masked from the VM filesystem (read from host before VM creation)
@@ -72,6 +75,17 @@ async function loadMountsConfig(
 	const errors: string[] = [];
 	let mounts: MountEntry[] = [];
 	let image: string | undefined;
+
+	// Resolve the guest workspace path before parsing mounts — the overlap
+	// checks below and the VM workspace mount depend on it.
+	// Precedence: env var > config "workspace" key > /workspace.
+	const envWorkspace = process.env.GONDOLIN_GUEST_WORKSPACE?.trim();
+	if (envWorkspace !== undefined && (envWorkspace === "" || !path.posix.isAbsolute(envWorkspace) || envWorkspace === "/")) {
+		errors.push(`GONDOLIN_GUEST_WORKSPACE: must be an absolute guest path (e.g. "/workspace")`);
+	} else if (envWorkspace) {
+		guestWorkspace = toPosix(envWorkspace);
+	}
+
 	try {
 		const raw = await fs.readFile(filePath, "utf8");
 		let parsed: unknown;
@@ -92,6 +106,19 @@ async function loadMountsConfig(
 				errors.push(`${filePath}: "image" must be a non-empty string (path to a gondolin build output directory)`);
 			} else {
 				image = path.isAbsolute(rawImage) ? rawImage : path.resolve(localCwd, rawImage);
+			}
+		}
+		const rawWorkspace = obj.workspace;
+		if (rawWorkspace !== undefined && rawWorkspace !== null) {
+			if (
+				typeof rawWorkspace !== "string" ||
+				rawWorkspace.trim() === "" ||
+				!path.posix.isAbsolute(rawWorkspace.trim()) ||
+				rawWorkspace.trim() === "/"
+			) {
+				errors.push(`${filePath}: "workspace" must be an absolute guest path (e.g. "/workspace")`);
+			} else if (!envWorkspace) {
+				guestWorkspace = toPosix(rawWorkspace.trim());
 			}
 		}
 		const rawMounts = obj.mounts;
@@ -137,9 +164,10 @@ async function loadMountsConfig(
 				);
 				continue;
 			}
-			if (guestPath === GUEST_WORKSPACE || guestPath.startsWith(GUEST_WORKSPACE + "/")) {
+			const overlapsWorkspace = guestPath === guestWorkspace || guestPath.startsWith(guestWorkspace + "/");
+			if (overlapsWorkspace) {
 				errors.push(
-					`${filePath}: mounts[${i}]: "${entry}" — guest path cannot overlap with ${GUEST_WORKSPACE}`,
+					`${filePath}: mounts[${i}]: "${entry}" — guest path cannot overlap with ${guestWorkspace}`,
 				);
 				continue;
 			}
@@ -195,9 +223,9 @@ function hostPathToGuest(hostRoot: string, hostPath: string, guestRoot: string):
 
 function toGuestPath(localCwd: string, inputPath: string): string {
 	const trimmed = stripAtPrefix(inputPath.trim());
-	if (!trimmed) return GUEST_WORKSPACE;
+	if (!trimmed) return guestWorkspace;
 	if (path.isAbsolute(trimmed)) {
-		if (isInsideHostPath(localCwd, trimmed)) return hostPathToGuest(localCwd, trimmed, GUEST_WORKSPACE);
+		if (isInsideHostPath(localCwd, trimmed)) return hostPathToGuest(localCwd, trimmed, guestWorkspace);
 		// Check additional mounts (sorted longest-first for correct nested matching)
 		for (const mount of additionalMounts) {
 			if (isInsideHostPath(mount.hostPath, trimmed)) {
@@ -206,7 +234,7 @@ function toGuestPath(localCwd: string, inputPath: string): string {
 		}
 		return path.posix.resolve("/", toPosix(trimmed));
 	}
-	return path.posix.resolve(GUEST_WORKSPACE, toPosix(trimmed));
+	return path.posix.resolve(guestWorkspace, toPosix(trimmed));
 }
 
 function createGondolinReadOps(vm: VM, localCwd: string): ReadOperations {
@@ -505,7 +533,7 @@ export default function (pi: ExtensionAPI) {
 	let shellPath = "/bin/sh";
 
 	async function startVm(ctx?: ExtensionContext): Promise<VM> {
-		ctx?.ui.setStatus("gondolin", ctx.ui.theme.fg("accent", `Gondolin: starting ${GUEST_WORKSPACE}`));
+		ctx?.ui.setStatus("gondolin", ctx.ui.theme.fg("accent", `Gondolin: starting ${guestWorkspace}`));
 
 		// Load additional mounts + optional custom image from pi-gondolin-mount-config.yml (host read, masked from guest)
 		const { mounts: loadedMounts, image: configImage, errors: mountErrors } = await loadMountsConfig(localCwd);
@@ -530,7 +558,7 @@ export default function (pi: ExtensionAPI) {
 
 		// Build mounts object: workspace (masked) + additional directories
 		const mounts: Record<string, VirtualProvider> = {
-			[GUEST_WORKSPACE]: new ShadowProvider(new RealFSProvider(localCwd), {
+			[guestWorkspace]: new ShadowProvider(new RealFSProvider(localCwd), {
 				shouldShadow: createShadowPathPredicate(MASKED_GUEST_FILES),
 			}),
 		};
@@ -549,10 +577,10 @@ export default function (pi: ExtensionAPI) {
 		vm = created;
 		ctx?.ui.setStatus(
 			"gondolin",
-			ctx.ui.theme.fg("accent", `Gondolin: ${created.id.slice(0, 8)} (${GUEST_WORKSPACE})`),
+			ctx.ui.theme.fg("accent", `Gondolin: ${created.id.slice(0, 8)} (${guestWorkspace})`),
 		);
 		const imageNote = activeImagePath ? ` Image: ${activeImagePath}.` : "";
-		ctx?.ui.notify(`Gondolin VM ready. ${localCwd} is mounted at ${GUEST_WORKSPACE}.${imageNote}`, "info");
+		ctx?.ui.notify(`Gondolin VM ready. ${localCwd} is mounted at ${guestWorkspace}.${imageNote}`, "info");
 		return created;
 	}
 
@@ -591,7 +619,7 @@ export default function (pi: ExtensionAPI) {
 				[
 					`Gondolin VM: ${activeVm.id}`,
 					`Host workspace: ${localCwd}`,
-					`Guest workspace: ${GUEST_WORKSPACE}`,
+					`Guest workspace: ${guestWorkspace}`,
 					`Image: ${activeImagePath ?? "default"}`,
 					`Shell: ${shellPath}`,
 				].join("\n"),
@@ -604,7 +632,7 @@ export default function (pi: ExtensionAPI) {
 		...localRead,
 		async execute(id, params, signal, onUpdate, ctx) {
 			const activeVm = await ensureVm(ctx);
-			const tool = createReadTool(GUEST_WORKSPACE, {
+			const tool = createReadTool(guestWorkspace, {
 				operations: createGondolinReadOps(activeVm, localCwd),
 			});
 			return tool.execute(id, params, signal, onUpdate);
@@ -615,7 +643,7 @@ export default function (pi: ExtensionAPI) {
 		...localWrite,
 		async execute(id, params, signal, onUpdate, ctx) {
 			const activeVm = await ensureVm(ctx);
-			const tool = createWriteTool(GUEST_WORKSPACE, {
+			const tool = createWriteTool(guestWorkspace, {
 				operations: createGondolinWriteOps(activeVm, localCwd),
 			});
 			return tool.execute(id, params, signal, onUpdate);
@@ -626,7 +654,7 @@ export default function (pi: ExtensionAPI) {
 		...localEdit,
 		async execute(id, params, signal, onUpdate, ctx) {
 			const activeVm = await ensureVm(ctx);
-			const tool = createEditTool(GUEST_WORKSPACE, {
+			const tool = createEditTool(guestWorkspace, {
 				operations: createGondolinEditOps(activeVm, localCwd),
 			});
 			return tool.execute(id, params, signal, onUpdate);
@@ -637,7 +665,7 @@ export default function (pi: ExtensionAPI) {
 		...localBash,
 		async execute(id, params, signal, onUpdate, ctx) {
 			const activeVm = await ensureVm(ctx);
-			const tool = createBashTool(GUEST_WORKSPACE, {
+			const tool = createBashTool(guestWorkspace, {
 				operations: createGondolinBashOps(activeVm, localCwd, shellPath),
 			});
 			return tool.execute(id, params, signal, onUpdate);
@@ -648,7 +676,7 @@ export default function (pi: ExtensionAPI) {
 		...localLs,
 		async execute(id, params, signal, onUpdate, ctx) {
 			const activeVm = await ensureVm(ctx);
-			const tool = createLsTool(GUEST_WORKSPACE, {
+			const tool = createLsTool(guestWorkspace, {
 				operations: createGondolinLsOps(activeVm, localCwd),
 			});
 			return tool.execute(id, params, signal, onUpdate);
@@ -659,7 +687,7 @@ export default function (pi: ExtensionAPI) {
 		...localFind,
 		async execute(id, params, signal, onUpdate, ctx) {
 			const activeVm = await ensureVm(ctx);
-			const tool = createFindTool(GUEST_WORKSPACE, {
+			const tool = createFindTool(guestWorkspace, {
 				operations: createGondolinFindOps(activeVm, localCwd),
 			});
 			return tool.execute(id, params, signal, onUpdate);
@@ -682,7 +710,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("before_agent_start", async (event, ctx) => {
 		await ensureVm(ctx);
 		const localLine = `Current working directory: ${localCwd}`;
-		let guestLine = `Current working directory: ${GUEST_WORKSPACE} (Gondolin VM; host workspace mounted from ${localCwd})`;
+		let guestLine = `Current working directory: ${guestWorkspace} (Gondolin VM; host workspace mounted from ${localCwd})`;
 		if (additionalMounts.length > 0) {
 			const mountDescs = additionalMounts
 				.map((m) => `${m.guestPath} (mounted from ${m.hostPath}${m.mode === "ro" ? ", read-only" : ""})`)
