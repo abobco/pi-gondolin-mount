@@ -39,7 +39,7 @@ The current working directory is mounted at `/workspace` inside the VM. File cha
 
 ## Additional mounts
 
-Create a `pi-gondolin-mount-config.yml` in your project directory to grant the VM access to directories outside the project. This file follows a docker-compose like syntax for mapping host directories to the VM. `<host-dir>:<guest-dir>:<privileges>`. 
+Create a `pi-gondolin-mount-config.yml` in your project directory to grant the VM access to directories outside the project. The file is searched for in the working directory and then each parent directory up to the filesystem root; the first one found wins. This lets a group of repositories under a common directory share the same config. It follows a docker-compose like syntax for mapping host directories to the VM. `<host-dir>:<guest-dir>:<privileges>`.
 
 Example:
 ```yaml
@@ -88,7 +88,7 @@ GONDOLIN_GUEST_DIR=./rust-assets npx gondolin exec -- sh -lc "rustc --version &&
 Point the extension at the built asset directory. Two ways, config wins over the env var:
 
 ```yaml
-# pi-gondolin-mount-config.yml — relative paths resolve against the project dir
+# pi-gondolin-mount-config.yml — relative paths resolve against the config file's directory
 image: ./rust-assets
 ```
 

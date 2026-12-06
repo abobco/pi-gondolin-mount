@@ -51,8 +51,10 @@ import {
 const GUEST_WORKSPACE = "/workspace";
 const DEFAULT_GREP_LIMIT = 100;
 
+const MOUNTS_CONFIG_FILENAME = "pi-gondolin-mount-config.yml";
+
 // Files masked from the VM filesystem (read from host before VM creation)
-const MASKED_GUEST_FILES = ["/pi-gondolin-mount-config.yml"];
+const MASKED_GUEST_FILES = [`/${MOUNTS_CONFIG_FILENAME}`];
 
 // Additional mounts configured via pi-gondolin-mount-config.yml (read from host before VM creation, masked from guest)
 interface MountEntry {
@@ -180,14 +182,42 @@ async function parseMountsFile(
 	return { mounts, errors, ...(image !== undefined ? { image } : {}) };
 }
 
+// Search pi-gondolin-mount-config.yml upwards from the given directory, returning
+// the first hit (closest to cwd wins). Returns undefined when there is none.
+async function findMountsConfig(startDir: string): Promise<string | undefined> {
+	let dir = path.resolve(startDir);
+	for (;;) {
+		const candidate = path.join(dir, MOUNTS_CONFIG_FILENAME);
+		try {
+			await fs.access(candidate);
+			return candidate;
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+			// not present here, keep walking
+		}
+		const parent = path.dirname(dir);
+		if (parent === dir) return undefined; // reached filesystem root
+		dir = parent;
+	}
+}
+
 async function loadMountsConfig(
 	localCwd: string,
 ): Promise<{ mounts: MountEntry[]; image: string | undefined; errors: string[] }> {
 	const errors: string[] = [];
-	// Defaults first; local (cwd) config overrides defaults on guest-path collisions.
+	// Defaults first; local config overrides defaults on guest-path collisions.
 	const defaults = await parseMountsFile(path.join(os.homedir(), DEFAULT_MOUNTS_FILE), { allowOverlap: true });
 	errors.push(...defaults.errors);
-	const local = await parseMountsFile(path.join(localCwd, "pi-gondolin-mount-config.yml"), {
+	let localConfigPath: string;
+	try {
+		localConfigPath = (await findMountsConfig(localCwd)) ?? path.join(localCwd, MOUNTS_CONFIG_FILENAME);
+	} catch (err) {
+		// e.g. a config file exists but is not readable — surface it instead of
+		// silently using a config from further up the tree.
+		errors.push(`${localCwd}: error searching for ${MOUNTS_CONFIG_FILENAME}: ${(err as Error).message}`);
+		localConfigPath = path.join(localCwd, MOUNTS_CONFIG_FILENAME);
+	}
+	const local = await parseMountsFile(localConfigPath, {
 		allowOverlap: false,
 	});
 	errors.push(...local.errors);
