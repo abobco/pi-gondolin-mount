@@ -32,20 +32,20 @@ A pi extension (declared via `"pi": { "extensions": ["./index.ts"] }` in `packag
 - `yaml` — parsing `pi-gondolin-mount-config.yml`
 
 **VM lifecycle:**
-- Created lazily on first `session_start` via `VM.create()`, binding CWD as a `RealFSProvider` mount at `/workspace`
+- Created lazily on first `session_start` via `VM.create()`, binding CWD as a `RealFSProvider` mount at the guest workspace (default `/workspace`, configurable — see below)
 - The CWD provider is wrapped in a `ShadowProvider` that masks `pi-gondolin-mount-config.yml` from the VM (ENOENT on reads, omitted from directory listings)
 - Reused across all tool calls (singleton via `ensureVm()`)
 - Destroyed on `session_shutdown`
 
 **Path translation (`toGuestPath`):**
-- Relative paths → `/workspace/<relative>`
-- Absolute paths inside the project → `/workspace/<relative>` (writes through to host)
+- Relative paths → `<guest-workspace>/<relative>`
+- Absolute paths inside the project → `<guest-workspace>/<relative>` (writes through to host)
 - Absolute paths matching a configured additional mount → translated to that mount's guest path
 - Other absolute paths → resolved against `/` (isolated within VM)
 
 **Tool routing pattern:** Each native pi tool is registered with an override `execute` that:
 1. Ensures the VM is running
-2. Creates a new tool instance pointed at `GUEST_WORKSPACE` with VM-backed operations
+2. Creates a new tool instance pointed at `guestWorkspace` with VM-backed operations
 3. Delegates to the guest-based tool
 
 The ops factory functions (`createGondolinReadOps`, `createGondolinWriteOps`, etc.) translate paths and delegate to `vm.fs.*` or `vm.exec()`.
@@ -54,7 +54,7 @@ The ops factory functions (`createGondolinReadOps`, `createGondolinWriteOps`, et
 - `session_start` — warms up the VM
 - `session_shutdown` — tears down the VM
 - `user_bash` — intercepts user-initiated bash to run inside the VM
-- `before_agent_start` — rewrites the system prompt to show `/workspace` as CWD
+- `before_agent_start` — rewrites the system prompt to show the guest workspace as CWD
 - Registered command `/gondolin` — shows VM status
 
 ### `pi-gondolin-mount-config.yml`
@@ -66,6 +66,8 @@ mounts:
   - /home/user/data:/mnt/data       # read-write
   - /home/user/readonly:/mnt/ro:ro  # read-only
 ```
+
+The guest path of the workspace is configurable via a `workspace` key in this file or the `GONDOLIN_GUEST_WORKSPACE` environment variable (default `/workspace`).
 
 ### `sandbox-claude-template.md`
 
