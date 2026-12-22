@@ -9,7 +9,7 @@ I found myself working on a project where I needed to copy a large number of fil
 ## Installation
 
 **Requirements:**
-- Node.js >= 23.6.0 (for `@earendil-works/gondolin`)
+- Node.js >= 22.19.0 (for Gondolin and the tested pi version)
 - QEMU (`sudo pacman -S qemu` on Arch, `sudo apt install qemu-utils qemu-system-x86` on Debian)
 
 ### Global install (recommended)
@@ -64,10 +64,10 @@ npx gondolin build --config rust-image-config.json --output ./rust-assets
 npx gondolin build --verify ./rust-assets
 
 # sanity-check the toolchain inside the image
-GONDOLIN_GUEST_DIR=./rust-assets npx gondolin exec -- sh -lc "rustc --version && cargo --version"
+npx gondolin exec --image ./rust-assets -- sh -lc "rustc --version && cargo --version"
 ```
 
-> Set `arch` in the config to match your host (`x86_64` or `aarch64`). Build outputs (`./*-assets/`) are gitignored.
+> Set `arch` in the config to match your host (`x86_64` or `aarch64`). Build outputs (`./*-assets/`) are gitignored. For `x86_64`, keep libkrunfw at `v5.5.0` with Gondolin 0.14.0: the builder does not recognize the archive layout used by newer releases.
 
 **Rolling your own:** copy `rust-image-config.json`, keep the default `rootfsPackages` (the sandbox helpers and the extension's `bash` probe depend on `bash`/`openssh`/etc.), and add your packages. Search [pkgs.alpinelinux.org](https://pkgs.alpinelinux.org/packages) for package names.
 
